@@ -5,9 +5,14 @@ Changelog for Nagato MCP Tools, based on [Keep a Changelog](https://keepachangel
 ## [Unreleased]
 
 ### Added
-- **Anime Hybrid Search Tool Suite** (`src/nagato_tools/anime.py`, `src/nagato_tools/__init__.py`, `src/nagato_tools/facade.py`): Complete tool suite for hybrid BM25 and dense vector retrieval over anime metadata (anime-offline-database with 41k+ entries) and live AniList/Kitsu API fallback:
-  - `nagato_anime_search`, `nagato_anime_fetch`, `nagato_anime_api_search`, `nagato_anime_init`, `nagato_anime_status`, `nagato_anime_build_index`, `nagato_anime_ingest`, `nagato_anime_compare_models`, `nagato_anime_list_packs`, `nagato_anime_external_ids`.
-  - Added dedicated `ANIME` tool category in `ToolCategory` enum and category metadata.
+- **Test Tooling Improvements** (Plan 0.3): Professional test tooling for NagatoFSM with structured outcomes, discovery, and provider architecture:
+  - **Test Provider Architecture** (`src/nagato_tools/provider_loader.py`, `src/nagato_tools/suite_dispatcher.py`, `src/nagato_tools/suite_contract.py`): Modular test provider system with dynamic discovery, config parsing, normalized result contract (`NormalizedSuiteResult`), and dispatcher layer. Providers live at `.nagato/test_provider.py` and are configured via `TitanTest/config.json` (or legacy `.nagato/config.json`).
+  - **Structured Test Outcomes** (`src/nagato_tools/test.py`): `nagato_run_test` now returns structured JSON with explicit status codes (`PASSED`, `FAILED`, `XPASS`, `ERROR`, `TIMEOUT`, `NO_TESTS`) instead of string parsing. Added `_determine_test_outcome()` helper for consistent classification.
+  - **Test Discovery Tool** (`src/nagato_tools/test.py`): New `nagato_discover_tests` tool using `pytest --collect-only` to discover test nodes matching patterns (including `check_*.py` benchmark acceptance checks) without running them. Reports collection errors, filters non-test lines, handles large output.
+  - **XFAIL/FIXTURE Fix Verification** (`src/nagato_tools/handlers/verification.py`): Updated to use structured outcomes from `nagato_run_test` (JSON first, legacy string fallback). FIXTURE_FIX now uses `NormalizedSuiteResult` contract with failed target details; falls back to legacy `get_gold_status()` when provider unavailable.
+  - **Lint Behavior Tests** (`TitanTest/FSM/test_nagato_lint_behavior.py`): 9 tests covering disabled mode, soft/hard mode, ruff unavailable fallback, auto-fix flag, syntax error blocking, non-Python file handling, path traversal protection, and default config values.
+  - **Minimal Provider Example** (`docs/test_provider_example.md`): Complete documentation with interface reference, schema, configuration, acceptance policies, troubleshooting, and trust boundary warning.
+- **Test Provider Reference Implementation** (`.nagato/test_provider.py`): Full pytest-based provider with JSON report parsing, timeout handling, error results, and optional `list_suites()`, `provider_info()`, `healthcheck()` functions.
 - **Shared Context Utilities** (`src/nagato_tools/context_utils.py`): Extracted shared context and workspace helpers (`_get_context`, `_get_workspace_root`, `_get_fsm_instance`, `set_active_fsm`) to prevent circular import dependencies across execution, edit, and plan modules.
 - **Plan Generation Tools** (`src/nagato_tools/plan.py`, `src/nagato_tools/plan_parser.py`): Integrated `nagato_write_plan` tool with dedicated plan parsing and undo tracking for structured multi-step task execution.
 - **MCP Server Workspace Bootstrap** (`src/nagato_mcp_tools/server.py`): Automated workspace config initialization upon MCP server startup via `initialize_workspace_config()`.
@@ -59,32 +64,6 @@ Changelog for Nagato MCP Tools, based on [Keep a Changelog](https://keepachangel
 
 ### Maintenance
 - **WebUI Assets** (`src/nagato_tools/webui_dist/`): Updated to new Vite build (`index-CGTfLYGS.js`, `index-MtSVh_jA.css`).
-
-## [Unreleased] - 2026-11-01
-
-### Added
-- **Action Journal Step Tracking** (`src/nagato_tools/action_journal.py`): Added `journal_step` parameter to `ActionContext.commit()` for explicit step control. Implemented `finalize_action_for_undo()` and `discard_action_for_undo()` in `MockFSMContext` for snapshot lifecycle management.
-- **File Rename with Full Undo Tracking** (`src/nagato_tools/edit.py`): Implemented `nagato_rename` with complete undo tracking for both source and destination files. Added graph node relocation support on rename operations.
-- **Directory Creation Parent Tracking** (`src/nagato_tools/edit.py`, `src/nagato_tools/plan.py`): Track intermediate parent directories in `nagato_create_dir` and `nagato_write_plan` for proper undo support of nested directory structures.
-- **Fuzzy Path Resolution** (`src/nagato_tools/input_repair.py`): Implemented Levenshtein distance-based fuzzy matching for non-existent paths. Added `normalize_relative_path()` to convert paths to workspace-relative format. Enhanced `resolve_file_path()` with fuzzy fallback when exact path not found.
-- **Signature End Line Tracking** (`src/nagato_tools/extractsignature.py`): Include `end_lineno` attribute in extracted signatures for precise range tracking and better tooling support.
-- **Semantic Index Staleness Marking** (`src/nagato_tools/undo.py`, `src/nagato_tools/semanticindex.py`): Added `mark_semantic_files_stale()` for external invalidation tracking. Integrated semantic index staleness marking on undo/redo operations.
-
-### Changed
-- **Action Journal Conflict Validation** (`src/nagato_tools/action_journal.py`): Strengthened undo/redo validation with SHA-256 content hashing, cross-effect dependency checks, and SqliteRowEffect rowid column support for primary key tracking.
-- **Facade Action Journal Integration** (`src/nagato_tools/facade.py`): Extended action journal coverage to all mutating tools (edit, rename, create, sync, plan, block operations). Added error-aware commit/abort logic based on result content analysis. Pass action context to semantic index sync operations for unified tracking.
-- **Semantic Index Multi-Language Support** (`src/nagato_tools/semanticindex.py`): Replaced Python-only AST parsing with analyzer registry for multi-language support. Implemented incremental reindexing with mtime comparison supporting non-Python files. Added supported_extensions filtering from analyzer registry.
-- **Search Index Refresh** (`src/nagato_tools/search.py`): Extracted semantic index refresh logic to dedicated `_ensure_semantic_index_current()` helper. Improved error handling with explicit warning messages on index refresh failure.
-- **Undo Snapshot Ordering** (`src/nagato_tools/undo.py`): Added timestamp-based snapshot sorting for reliable history ordering. Implemented journaled snapshot migration with validation and rollback support.
-
-### Fixed
-- **File I/O Line Ending Consistency** (`src/nagato_tools/edit.py`, `src/nagato_tools/plan.py`, `src/nagato_tools/undo.py`): Use explicit file open with `newline=''` for consistent line ending handling across platforms.
-- **Rename Edge Case** (`src/nagato_tools/edit.py`): Add early return when source equals destination in rename operation.
-- **Fuzzy Path Virtual Paths** (`src/nagato_tools/input_repair.py`): Skip fuzzy matching for virtual paths (`.`, `./`, `.\\`) and empty strings. Exclude common build/cache directories from fuzzy search (`.venv`, `__pycache__`, `.git`, etc.).
-- **Undo Redo Multi-Step** (`src/nagato_tools/undo.py`): Fixed multi-step redo to process sequentially with proper error handling.
-
-### Maintenance
-- **WebUI Assets** (`src/nagato_tools/webui_dist/`): Updated to new Vite build (`index-CBXh4o5G.js`).
 
 ## [0.2.5] - 2026-10-10
 
