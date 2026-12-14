@@ -43,7 +43,7 @@ class DispatcherError(Exception):
     pass
 
 
-def run_suite_via_provider(
+async def run_suite_via_provider(
     workspace_root: Path,
     semantic_role: str,
     session_id: str,
@@ -72,6 +72,10 @@ def run_suite_via_provider(
     Returns:
         A NormalizedSuiteResult object.
     """
+    # Invalidate any existing latest result for this role before attempting a new run
+    # This prevents stale results from being used if the new run fails
+    _invalidate_latest_result(workspace_root, semantic_role)
+    
     try:
         # Step 1: Load config and provider
         config = load_provider_config(workspace_root)
@@ -93,25 +97,40 @@ def run_suite_via_provider(
         )
         
         # Step 4: Call provider with timeout handling
-        # TODO: In a full implementation, wrap this in asyncio.wait_for or similar for timeout enforcement.
-        try:
-            provider_result = run_suite_func(
+        import asyncio
+        import concurrent.futures
+        
+        def _run_provider_sync():
+            """Run provider synchronously in a thread pool."""
+            return run_suite_func(
                 suite_name=suite_name,
                 target=target,
                 context=provider_context,
             )
-        except TimeoutError as e:
-            return create_error_result(
+        
+        try:
+            # Run provider in thread pool with timeout
+            loop = asyncio.get_event_loop()
+            provider_result = await asyncio.wait_for(
+                loop.run_in_executor(None, _run_provider_sync),
+                timeout=timeout_seconds
+            )
+        except asyncio.TimeoutError:
+            error_result = create_error_result(
                 suite_name=suite_name,
                 reason=f"Timeout after {timeout_seconds}s",
-                logs=str(e),
+                logs=f"Provider exceeded configured timeout of {timeout_seconds}s",
             )
+            _persist_suite_result(workspace_root, semantic_role, error_result)
+            return error_result
         except Exception as e:
-            return create_error_result(
+            error_result = create_error_result(
                 suite_name=suite_name,
                 reason=f"Provider exception: {type(e).__name__}",
                 logs=str(e),
             )
+            _persist_suite_result(workspace_root, semantic_role, error_result)
+            return error_result
         
         # Step 5: Normalize and validate the result
         result = _normalize_and_validate_provider_result(provider_result, suite_name)
@@ -122,17 +141,46 @@ def run_suite_via_provider(
         return result
         
     except ProviderLoadError as e:
-        return create_error_result(
+        error_result = create_error_result(
             suite_name="unknown",
             reason=f"Provider loading failed: {str(e)}",
             logs=str(e),
         )
+        _persist_suite_result(workspace_root, semantic_role, error_result)
+        return error_result
     except Exception as e:
-        return create_error_result(
+        error_result = create_error_result(
             suite_name="unknown",
             reason=f"Dispatcher error: {type(e).__name__}: {str(e)}",
             logs=str(e),
         )
+        _persist_suite_result(workspace_root, semantic_role, error_result)
+        return error_result
+
+
+def _invalidate_latest_result(workspace_root: Path, semantic_role: str) -> None:
+    """
+    Invalidate the latest result for a semantic role by removing the artifact file.
+    This ensures that a failed run doesn't leave a stale successful result.
+    
+    Args:
+        workspace_root: Root of the Nagato workspace.
+        semantic_role: Semantic role of the suite (e.g. "gold", "targeted").
+    """
+    try:
+        suite_results_dir = _get_suite_results_dir(workspace_root)
+        result_file = suite_results_dir / f"{semantic_role}_latest.json"
+        if result_file.exists():
+            result_file.unlink()
+        
+        # Also invalidate legacy gold artifact
+        if semantic_role == "gold":
+            legacy_file = workspace_root / "debug_outputs" / "gold_full_latest.status.json"
+            if legacy_file.exists():
+                legacy_file.unlink()
+    except Exception:
+        # Best effort - don't fail the run if invalidation fails
+        pass
 
 
 def _normalize_and_validate_provider_result(
@@ -213,29 +261,28 @@ def _persist_suite_result(
         workspace_root: Root of the Nagato workspace.
         semantic_role: Semantic role of the suite (e.g. "gold", "targeted").
         result: Normalized result to persist.
+    
+    Raises:
+        OSError: If persistence fails (caller should handle).
     """
     # Ensure artifact directories exist
     suite_results_dir = _get_suite_results_dir(workspace_root)
     suite_results_dir.mkdir(parents=True, exist_ok=True)
     
-    # Write generic suite result artifact
+    # Write generic suite result artifact atomically
     result_file = suite_results_dir / f"{semantic_role}_latest.json"
-    try:
-        result_file.write_text(json.dumps(result.to_dict(), indent=2), encoding="utf-8")
-    except Exception as e:
-        # Log but don't fail; result persistence is best-effort
-        pass
+    tmp_file = result_file.with_suffix(".tmp")
+    tmp_file.write_text(json.dumps(result.to_dict(), indent=2), encoding="utf-8")
+    tmp_file.replace(result_file)
     
-    # For "gold" role, also write legacy compat artifact
+    # For "gold" role, also write legacy compat artifact atomically
     if semantic_role == "gold":
         legacy_file = workspace_root / "debug_outputs" / "gold_full_latest.status.json"
         legacy_file.parent.mkdir(parents=True, exist_ok=True)
         legacy_payload = project_to_legacy_gold_status(result)
-        try:
-            legacy_file.write_text(json.dumps(legacy_payload, indent=2), encoding="utf-8")
-        except Exception as e:
-            # Log but don't fail
-            pass
+        tmp_legacy = legacy_file.with_suffix(".tmp")
+        tmp_legacy.write_text(json.dumps(legacy_payload, indent=2), encoding="utf-8")
+        tmp_legacy.replace(legacy_file)
 
 
 def get_latest_suite_result(

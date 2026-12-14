@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -10,6 +11,44 @@ from nagato_tools.config import get_workspace_root
 from nagato_tools.ctx_mock import get_mock_context
 from nagato_tools.errors import _nagato_error as nagato_error
 from nagato_tools.lint import nagato_lint
+
+
+def _determine_test_outcome(output: str, exit_code: int) -> str:
+    """
+    Determine structured test outcome from pytest output and exit code.
+    
+    Returns one of: "PASSED", "FAILED", "XPASS", "ERROR", "TIMEOUT", "NO_TESTS"
+    """
+    if not output:
+        return "ERROR"
+    
+    # Check for timeout (shouldn't happen here as timeout is handled earlier)
+    if "Hard timeout" in output or "idle timeout" in output:
+        return "TIMEOUT"
+    
+    # Check for no tests collected
+    if "no tests collected" in output.lower() or "collected 0 items" in output.lower():
+        return "NO_TESTS"
+    
+    # Check for XPASS (test passed but was marked xfail)
+    if "XPASS" in output:
+        return "XPASS"
+    
+    # Check for explicit PASSED/FAILED/ERROR headers
+    if "=== PASSED ===" in output:
+        return "PASSED"
+    elif "=== FAILED" in output:
+        return "FAILED"
+    elif "=== ERROR" in output:
+        return "ERROR"
+    
+    # Fallback to exit code
+    if exit_code == 0:
+        return "PASSED"
+    elif exit_code == 5:  # pytest exit code 5 = no tests collected
+        return "NO_TESTS"
+    else:
+        return "FAILED"
 
 
 def _get_workspace_root(ctx: Optional[Any] = None) -> Path:
@@ -89,7 +128,7 @@ def _resolve_python_executable(workspace_root: Optional[Path] = None) -> str:
     return sys.executable
 
 
-def _try_dispatch_suite_via_provider(
+async def _try_dispatch_suite_via_provider(
     semantic_role: str,
     session_id: str,
     fsm_state: str,
@@ -114,7 +153,7 @@ def _try_dispatch_suite_via_provider(
     
     try:
         # Attempt to dispatch via new provider architecture
-        result = run_suite_via_provider(
+        result = await run_suite_via_provider(
             workspace_root=workspace_root,
             semantic_role=semantic_role,
             session_id=session_id,
@@ -156,14 +195,35 @@ async def nagato_run_test(
     if not test_node_id or not isinstance(test_node_id, str):
         return nagato_error("test_node_id must be a non-empty string specifying a pytest node or test file path.", tool="nagato_run_test")
 
+    # Validate test_node_id: reject option-like inputs and paths outside workspace
+    if test_node_id.startswith("-"):
+        return nagato_error(f"test_node_id cannot start with '-': {test_node_id}. Use pytest node IDs like 'path/to/test.py::test_name'.", tool="nagato_run_test")
+    
     ctx = _get_context(_ctx)
     workspace_root = _get_workspace_root(_ctx)
+    
+    # Resolve file portion of node ID against workspace
+    file_part = test_node_id.split("::")[0] if "::" in test_node_id else test_node_id
+    if file_part and not file_part.startswith("-"):
+        try:
+            from nagato_tools.config import resolve_allowed_path
+            resolved_path, is_allowed = resolve_allowed_path(file_part, ctx=ctx)
+            if not is_allowed:
+                return nagato_error(f"Test path '{file_part}' resolves outside workspace root.", tool="nagato_run_test")
+        except Exception:
+            # If resolution fails, let pytest handle it (will fail with collection error)
+            pass
+
     python_executable = _resolve_python_executable(workspace_root)
 
     try:
         log_dir = workspace_root / "debug_outputs"
         log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / "nagato_run_test_latest.log"
+        
+        # Generate unique run ID and log path
+        import uuid
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        log_path = log_dir / f"nagato_run_test_{run_id}.log"
 
         env = {
             **os.environ,
@@ -217,17 +277,59 @@ async def nagato_run_test(
             await kill_subprocess_tree(process)
             partial_output = "".join(output_lines)
             log_path.write_text(partial_output, encoding="utf-8")
-            return nagato_error(timed_out_reason, tool="nagato_run_test")
+            # Record timeout in recent_tests
+            if hasattr(ctx, 'push_recent_test'):
+                duration = loop.time() - start_time
+                ctx.push_recent_test({
+                    "test_tool": "nagato_run_test",
+                    "test_node": test_node_id,
+                    "status": "TIMEOUT",
+                    "exit_code": -1,
+                    "summary": f"TIMEOUT: {timed_out_reason}",
+                    "duration_seconds": round(duration, 2),
+                    "run_id": run_id,
+                    "log_path": str(log_path),
+                })
+            return nagato_error(f"{timed_out_reason}\nLog: {log_path}", tool="nagato_run_test")
 
         await process.wait()
 
         output = "".join(output_lines)
         log_path.write_text(output, encoding="utf-8")
 
-        status = "PASSED" if process.returncode == 0 else f"FAILED (exit {process.returncode})"
+        # Determine structured outcome
+        outcome_status = _determine_test_outcome(output, process.returncode)
+        status_display = "PASSED" if process.returncode == 0 else f"FAILED (exit {process.returncode})"
         # Output last 4000 characters — enough for pytest --tb=short output
         tail = output[-4000:] if len(output) > 4000 else output
-        return f"=== {status} ===\n{tail}"
+        result_text = f"=== {status_display} ===\n{tail}"
+        
+        # Push to recent_tests buffer (NEW: separate test observation buffer)
+        if hasattr(ctx, 'push_recent_test'):
+            duration = loop.time() - start_time
+            ctx.push_recent_test({
+                "test_tool": "nagato_run_test",
+                "test_node": test_node_id,
+                "status": outcome_status,
+                "exit_code": process.returncode,
+                "summary": result_text,
+                "duration_seconds": round(duration, 2),
+                "run_id": run_id,
+                "log_path": str(log_path),
+            })
+        
+        # Return structured result as JSON for programmatic consumption
+        import json
+        structured_result = {
+            "status": outcome_status,
+            "exit_code": process.returncode,
+            "summary": result_text,
+            "duration_seconds": round(loop.time() - start_time, 2),
+            "run_id": run_id,
+            "log_path": str(log_path),
+            "test_node": test_node_id,
+        }
+        return json.dumps(structured_result)
 
     except Exception as e:
         return nagato_error(str(e), tool="nagato_run_test")
@@ -246,13 +348,17 @@ async def nagato_run_gold_full(_ctx: Optional[Any] = None) -> str:
     ctx = _get_context(_ctx)
     workspace_root = _get_workspace_root(_ctx)
     
+    # Get session ID and state from context if available
+    session_id = getattr(ctx, 'session_id', 'unknown')
+    fsm_state = getattr(ctx, 'GetState', lambda: 'VERIFYING')()
+    
     try:
         # Try provider dispatch (if available and configured)
         if PROVIDER_AVAILABLE:
             provider_result = _try_dispatch_suite_via_provider(
                 semantic_role="gold",
-                session_id="unknown",  # Will be set by the host caller
-                fsm_state="VERIFYING",  # Nominal state for gold suite
+                session_id=session_id,
+                fsm_state=fsm_state,
                 target=None,
                 baseline_reds=None,
                 workspace_root=workspace_root,
@@ -275,6 +381,21 @@ async def nagato_run_gold_full(_ctx: Optional[Any] = None) -> str:
                 if failed_files:
                     detail_msg += "Failed/Error Files:\n" + "\n".join(f"  - {f}" for f in failed_files) + "\n"
                 detail_msg += f"[Executed via provider: {provider_result.get('suite_name', 'unknown')}]\n"
+                
+                # Push to recent_tests buffer (NEW: separate test observation buffer)
+                if hasattr(ctx, 'push_recent_test'):
+                    ctx.push_recent_test({
+                        "test_tool": "nagato_run_gold_full",
+                        "test_node": "gold_full",
+                        "status": "PASSED" if exit_code == 0 else "FAILED",
+                        "exit_code": exit_code,
+                        "summary": detail_msg,
+                        "duration_seconds": None,  # Provider doesn't return duration
+                        "reds": reds,
+                        "passed": passed,
+                        "failed_files": failed_files,
+                    })
+                
                 return detail_msg
 
         return nagato_error(
@@ -298,6 +419,10 @@ async def nagato_run_configured_suite(semantic_role: Optional[str] = None, _ctx:
     ctx = _get_context(_ctx)
     workspace_root = _get_workspace_root(_ctx)
 
+    # Get session ID and state from context if available
+    session_id = getattr(ctx, 'session_id', 'unknown')
+    fsm_state = getattr(ctx, 'GetState', lambda: 'VERIFYING')()
+
     role = semantic_role
     if role is None:
         role = "gold"
@@ -320,10 +445,11 @@ async def nagato_run_configured_suite(semantic_role: Optional[str] = None, _ctx:
 
     provider_result = _try_dispatch_suite_via_provider(
         semantic_role=role,
-        session_id="unknown",
-        fsm_state="VERIFYING",
+        session_id=session_id,
+        fsm_state=fsm_state,
         target=None,
         baseline_reds=None,
+        workspace_root=workspace_root,
     )
     if provider_result is None:
         return nagato_error(
@@ -347,11 +473,90 @@ async def nagato_run_configured_suite(semantic_role: Optional[str] = None, _ctx:
     if failed_files:
         detail_msg += "Failed/Error Files:\n" + "\n".join(f"  - {f}" for f in failed_files) + "\n"
     detail_msg += f"[Executed via provider: {provider_result.get('suite_name', role)}]\n"
+    
+    # Push to recent_tests buffer (NEW: separate test observation buffer)
+    if hasattr(ctx, 'push_recent_test'):
+        ctx.push_recent_test({
+            "test_tool": "nagato_run_configured_suite",
+            "test_node": role,
+            "status": "PASSED" if exit_code == 0 else "FAILED",
+            "exit_code": exit_code,
+            "summary": detail_msg,
+            "duration_seconds": None,
+            "reds": reds,
+            "passed": passed,
+            "failed_files": failed_files,
+        })
+    
     return detail_msg
+
+
+async def nagato_discover_tests(
+    pattern: str = "test_*.py",
+    _ctx: Optional[Any] = None,
+) -> str:
+    """
+    Discover pytest test nodes matching a pattern without running them.
+    
+    Args:
+        pattern: File or directory pattern to search for tests (e.g., "TitanTest", "TitanTest/test_unit.py", "check_*.py").
+        _ctx: Optional session context (injected by facade).
+    
+    Returns:
+        List of discovered test node IDs, one per line.
+    """
+    ctx = _get_context(_ctx)
+    workspace_root = _get_workspace_root(_ctx)
+    python_executable = _resolve_python_executable(workspace_root)
+
+    try:
+        env = {
+            **os.environ,
+            "PYTHONUTF8": "1",
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONPATH": str(workspace_root),
+        }
+        # Use pytest --collect-only to discover tests
+        # Pattern is passed as-is; pytest handles directory traversal and globbing
+        cmd = [python_executable, "-m", "pytest", "--collect-only", "-q", pattern]
+
+        process = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(workspace_root),
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+
+        stdout, _ = await process.communicate()
+        output = stdout.decode("utf-8", errors="replace")
+
+        if process.returncode != 0:
+            return f"Collection failed (exit {process.returncode}):\n{output[-2000:]}"
+
+        # Parse collected test nodes
+        lines = output.strip().split("\n")
+        test_nodes = []
+        for line in lines:
+            line = line.strip()
+            if line and ("::" in line or line.endswith(".py")):
+                # Filter out non-test lines
+                if "test_" in line or "check_" in line:
+                    test_nodes.append(line)
+
+        if not test_nodes:
+            return f"No tests found matching pattern: {pattern}"
+
+        return f"Discovered {len(test_nodes)} test node(s):\n" + "\n".join(test_nodes)
+
+    except Exception as e:
+        return nagato_error(str(e), tool="nagato_discover_tests")
 
 
 # Non-prefixed aliases for MCP server compatibility
 run_test = nagato_run_test
 run_gold_full = nagato_run_gold_full
 run_configured_suite = nagato_run_configured_suite
-__all__ = ['nagato_run_test', 'nagato_run_gold_full', 'nagato_run_configured_suite']
+discover_tests = nagato_discover_tests
+__all__ = ['nagato_run_test', 'nagato_run_gold_full', 'nagato_run_configured_suite', 'nagato_discover_tests']
