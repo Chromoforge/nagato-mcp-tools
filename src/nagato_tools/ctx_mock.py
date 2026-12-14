@@ -182,6 +182,9 @@ class MockFSMContext:
     # Set by fsm.functions_internal._post_edit_safety._maybe_rollback_after_edit
     # so the FSM pipeline can skip its own rollback_and_refute (dedup guard).
     _last_insight_sync_rolled_back: bool = False
+    
+    # Files dropped via drag-and-drop since last turn (cleared after next model request)
+    dropped_files: list[str] = []
 
     # Standalone undo tracking
     _undo_dir: Optional[Path] = None
@@ -667,6 +670,7 @@ class MockFSMContext:
             "anchor": anchor or "",
             "run_id": run_id or "",
             "pending_files": [],
+            "dropped_files": getattr(self, "dropped_files", []),
             "recent_actions": getattr(self, "recent_actions", []),
             "recent_errors": getattr(self, "recent_errors", []),
             "recent_calls": getattr(self, "recent_calls", []),

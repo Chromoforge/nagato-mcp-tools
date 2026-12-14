@@ -45,6 +45,57 @@ def get_allowlist_file() -> Path:
     return get_global_nagato_home() / "allowed_workspaces.yaml"
 
 
+def get_user_prefs_file() -> Path:
+    """Get the path to ~/.nagato/user_prefs.json."""
+    return get_global_nagato_home() / "user_prefs.json"
+
+
+def load_user_prefs() -> Dict[str, Any]:
+    """Load user preferences from ~/.nagato/user_prefs.json."""
+    path = get_user_prefs_file()
+    if not path.exists():
+        return {}
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+            if not isinstance(data, dict):
+                return {}
+            return data
+    except Exception as e:
+        logger.warning("Failed to load user preferences: %s", e)
+        return {}
+
+
+def save_user_prefs(prefs: Dict[str, Any]) -> None:
+    """Save user preferences to ~/.nagato/user_prefs.json atomically."""
+    path = get_user_prefs_file()
+    tmp_path = path.with_suffix(".tmp")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as f:
+            json.dump(prefs, f, indent=2)
+        tmp_path.replace(path)
+    except Exception as e:
+        logger.warning("Failed to save user preferences: %s", e)
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
+
+
+def get_user_pref(key: str, default: Any = None) -> Any:
+    """Get a single user preference value."""
+    prefs = load_user_prefs()
+    return prefs.get(key, default)
+
+
+def set_user_pref(key: str, value: Any) -> None:
+    """Set a single user preference value."""
+    prefs = load_user_prefs()
+    prefs[key] = value
+    save_user_prefs(prefs)
+
+
 def load_workspaces_registry() -> Dict[str, Any]:
     """Load the registry JSON from ~/.nagato/workspaces.json safely."""
     path = get_registry_file()
