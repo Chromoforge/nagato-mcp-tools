@@ -207,6 +207,9 @@ def _split_large_chunk_ast_aware(source_code: str, node: ast.AST | None, max_cha
 
 from nagato_tools.config import (
     get_ignored_dirs,
+    get_ignored_extensions,
+    get_ignored_files,
+    get_insight_config,
     get_semantic_search_config,
     resolve_db_path,
     resolve_semantic_search_root,
@@ -893,19 +896,6 @@ class SemanticIndexSearch:
         if not target_file.exists():
             return f"ERROR: File {file_rel_path} not found."
 
-        with target_file.open("r", encoding="utf-8", errors="replace") as f:
-            source_code = f.read()
-
-        # Use analyzer registry for all file types
-        from nagato_tools.insight_file_analyzers import get_analyzer_registry
-        registry = get_analyzer_registry()
-        analysis = registry.analyze_file(source_code, file_rel_path, target_file)
-        
-        if analysis.errors:
-            for err in analysis.errors:
-                logger.warning(f"Analysis error in {file_rel_path}: {err}")
-            # Continue with partial analysis rather than skipping
-
         # 1. Fire AST extractions for symbols and calls (Python only)
         extracted_sigs = []
         call_data = {"calls": {}, "called_from": {}}
@@ -921,6 +911,21 @@ class SemanticIndexSearch:
             except Exception as e:
                 return f"AST analysis failed for {file_rel_path}: {str(e)}"
         else:
+            try:
+                from nagato_tools.insight_file_analyzers import get_analyzer_registry
+            except ModuleNotFoundError as exc:
+                if exc.name not in {"fsm.insight", "fsm.insight.file_analyzers", "nagato_tools.insight_file_analyzers"}:
+                    raise
+                message = f"Symbol update skipped for {file_rel_path}: Insight file analyzers are unavailable."
+                logger.warning(message)
+                return message
+
+            with target_file.open("r", encoding="utf-8", errors="replace") as f:
+                source_code = f.read()
+            analysis = get_analyzer_registry().analyze_file(source_code, file_rel_path, target_file)
+            for err in analysis.errors:
+                logger.warning(f"Analysis error in {file_rel_path}: {err}")
+
             # For non-Python files, use analyzer symbols and references
             for symbol in analysis.symbols:
                 extracted_sigs.append({
@@ -986,6 +991,16 @@ class SemanticIndexSearch:
 
         if not target_file.exists():
             return f"ERROR: File {file_rel_path} not found."
+
+        file_size = target_file.stat().st_size
+        insight_cfg = get_insight_config(workspace_root / ".nagato" / "functions_config.json")
+        max_file_bytes = insight_cfg.get("max_file_bytes", 2 * 1024 * 1024)
+        if file_size > max_file_bytes:
+            return f"Skipped: {file_rel_path} ({file_size} bytes) exceeds max_file_bytes ({max_file_bytes})"
+
+        # Get semantic search config for batch processing
+        semantic_config = get_semantic_search_config(ctx=ctx)
+        max_chunk_chars = self._get_max_chunk_chars()
 
         with target_file.open("r", encoding="utf-8", errors="replace") as f:
             source_code = f.read()
@@ -1124,7 +1139,8 @@ class SemanticIndexSearch:
             cursor.execute("DELETE FROM indexed_file_meta WHERE file_path = ?", (file_rel_path,))
 
             if chunks and self.has_vector_support:
-                for code, meta, vec in zip(chunks, metas, self.Model.embed(chunks, batch_size=32, parallel=1)):
+                embed_batch_size = semantic_config.batch_size if semantic_config else 32
+                for code, meta, vec in zip(chunks, metas, self.Model.embed(chunks, batch_size=embed_batch_size, parallel=1)):
                     cursor.execute(
                         "INSERT INTO code_chunks (file_path, line_number, content, symbol_name, node_id, chunk_type) VALUES (?, ?, ?, ?, ?, ?)",
                         (meta["file"], meta["line"], f"# {meta['name']}\n{code}", meta.get("symbol_name", ""), meta.get("node_id", ""), meta.get("chunk_type", "code")),
@@ -1223,6 +1239,8 @@ class SemanticIndexSearch:
 
         # Get ignored_dirs and search_dirs from functions_config.json (works for both FSM and standalone)
         ignored_dirs = get_ignored_dirs(ctx=ctx)
+        ignored_extensions = get_ignored_extensions(ctx=ctx)
+        ignored_files = get_ignored_files(ctx=ctx)
         semantic_config = get_semantic_search_config(ctx=ctx)
         search_dirs = semantic_config.search_dirs if semantic_config else []
         
@@ -1265,6 +1283,15 @@ class SemanticIndexSearch:
                     
                     ext = file_path.suffix.lower()
                     rel_path = str(file_path.relative_to(workspace_root)).replace("\\", "/")
+                    
+                    # Skip ignored extensions
+                    if ext in ignored_extensions:
+                        continue
+                    
+                    # Skip ignored file patterns
+                    import fnmatch
+                    if any(fnmatch.fnmatch(file, pattern) for pattern in ignored_files):
+                        continue
                     
                     if ext in supported_extensions:
                         files_to_sync.append(file_path)
@@ -1348,29 +1375,53 @@ class SemanticIndexSearch:
         error_count = 0
         total_files = len(files_to_sync)
         
-        for i, file_path in enumerate(files_to_sync):
-            if external:
-                stored_path = file_path.resolve().as_posix()
-            else:
-                stored_path = str(file_path.relative_to(workspace_root).as_posix())
+        # Get batch config for memory management
+        batch_size = semantic_config.batch_size if semantic_config else 50
+        max_memory_mb = semantic_config.max_memory_mb if semantic_config else 512
+        
+        # Process files in batches to limit memory usage
+        for batch_start in range(0, total_files, batch_size):
+            batch_end = min(batch_start + batch_size, total_files)
+            batch_files = files_to_sync[batch_start:batch_end]
             
-            if progress_callback:
-                progress_callback(i + 1, total_files, stored_path)
-            
-            logger.info(f"Syncing [{i+1}/{total_files}]: {stored_path}")
-            
-            try:
-                # Use the single-file sync method
-                result = self.sync_file_all(stored_path, ctx)
-                if "Indexed:" in result:
-                    indexed_count += 1
-                elif "Skipped:" in result or "ERROR:" in result or "not found" in result:
-                    skipped_count += 1
+            for i, file_path in enumerate(batch_files):
+                global_idx = batch_start + i
+                if external:
+                    stored_path = file_path.resolve().as_posix()
                 else:
+                    stored_path = str(file_path.relative_to(workspace_root).as_posix())
+                
+                if progress_callback:
+                    progress_callback(global_idx + 1, total_files, stored_path)
+                
+                logger.info(f"Syncing [{global_idx+1}/{total_files}]: {stored_path}")
+                
+                try:
+                    # Use the single-file sync method
+                    result = self.sync_file_all(stored_path, ctx)
+                    if "Indexed:" in result:
+                        indexed_count += 1
+                    elif "Skipped:" in result or "ERROR:" in result or "not found" in result:
+                        skipped_count += 1
+                    else:
+                        error_count += 1
+                except Exception as e:
+                    logger.error(f"Failed to sync {stored_path}: {str(e)}")
                     error_count += 1
-            except Exception as e:
-                logger.error(f"Failed to sync {stored_path}: {str(e)}")
-                error_count += 1
+            
+            # Force garbage collection between batches to release memory
+            import gc
+            gc.collect()
+            
+            # Optional: check memory usage and warn if approaching limit
+            try:
+                import psutil
+                process = psutil.Process()
+                mem_mb = process.memory_info().rss / (1024 * 1024)
+                if mem_mb > max_memory_mb:
+                    logger.warning(f"Memory usage ({mem_mb:.0f} MB) exceeds limit ({max_memory_mb} MB) after batch {batch_start//batch_size + 1}")
+            except ImportError:
+                pass  # psutil not available, skip memory check
         
         # Second pass: create FILE nodes for unsupported file types (images, videos, CAD, etc.)
         # These files don't get full analysis but should still have FILE nodes in the Insight graph
