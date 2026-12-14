@@ -36,12 +36,76 @@ class EffectType(str, Enum):
     FILE = "FILE"
     FSM_STATE = "FSM_STATE"
     SQLITE_ROW = "SQLITE_ROW"
+    SUBGOALS = "SUBGOALS"
     CUSTOM = "CUSTOM"
+    OBSERVATION_PUSH = "OBSERVATION_PUSH"
 
 
 class UndoConflictError(RuntimeError):
     """Raised when live state diverges from the expected state during undo/redo."""
     pass
+
+
+class ObservationPushOp:
+    """Reversible operation for observation buffer pushes (actions, errors, calls, tests)."""
+    
+    effect_type: str = EffectType.OBSERVATION_PUSH.value
+    
+    def __init__(
+        self,
+        buffer_name: str,
+        entry: dict,
+        index: Optional[int] = None,
+        before_entry: Optional[dict] = None,
+    ):
+        self.buffer_name = buffer_name
+        self.entry = copy.deepcopy(entry)
+        self.index = index
+        self.before_entry = copy.deepcopy(before_entry)
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "effect_type": self.effect_type,
+            "buffer_name": self.buffer_name,
+            "entry": self.entry,
+            "index": self.index,
+            "before_entry": self.before_entry,
+        }
+    
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> ObservationPushOp:
+        return cls(
+            buffer_name=data["buffer_name"],
+            entry=data["entry"],
+            index=data.get("index"),
+            before_entry=data.get("before_entry"),
+        )
+    
+    def apply_undo(self, workspace_root: Path, session_id: Optional[str] = None, context: Optional[Any] = None) -> None:
+        if context is None or self.buffer_name not in ("recent_actions", "recent_errors", "recent_calls", "recent_tests"):
+            raise UndoConflictError("UNDO_CONFLICT: observation buffer unavailable.")
+        buffer = getattr(context, self.buffer_name)
+        index = self.index if self.index is not None else len(buffer) - 1
+        if index < 0 or index >= len(buffer) or buffer[index] != self.entry:
+            raise UndoConflictError(f"UNDO_CONFLICT: observation in {self.buffer_name} changed.")
+        if self.before_entry is None:
+            buffer.pop(index)
+        else:
+            buffer[index] = copy.deepcopy(self.before_entry)
+    
+    def apply_redo(self, workspace_root: Path, session_id: Optional[str] = None, context: Optional[Any] = None) -> None:
+        if context is None or self.buffer_name not in ("recent_actions", "recent_errors", "recent_calls", "recent_tests"):
+            raise UndoConflictError("REDO_CONFLICT: observation buffer unavailable.")
+        buffer = getattr(context, self.buffer_name)
+        index = self.index if self.index is not None else len(buffer)
+        if index < 0 or index > len(buffer):
+            raise UndoConflictError(f"REDO_CONFLICT: observation in {self.buffer_name} changed.")
+        if self.before_entry is None:
+            buffer.insert(index, copy.deepcopy(self.entry))
+        elif index >= len(buffer) or buffer[index] != self.before_entry:
+            raise UndoConflictError(f"REDO_CONFLICT: observation in {self.buffer_name} changed.")
+        else:
+            buffer[index] = copy.deepcopy(self.entry)
 
 
 # ---------------------------------------------------------------------------
@@ -199,10 +263,18 @@ class FileEffect:
 
     def _resolve_target(self, workspace_root: Path, session_id: Optional[str] = None) -> Path:
         if self.namespace == "session" and session_id:
-            return workspace_root / ".nagato" / "sessions" / session_id / self.file_path
-        return workspace_root / self.file_path
+            try:
+                try:
+                    from fsm.config_paths import _get_yaml_value  # host-only
+                except (ImportError, Exception):
+                    _get_yaml_value = None  # type: ignore[misc]  # fsm-only; standalone gets None
+                config_dir = _get_yaml_value("fsm.paths.handover_dir", ".nagato/handovers", workspace_root=workspace_root)
+                return (workspace_root / config_dir / "sessions" / session_id / self.file_path).resolve()
+            except Exception:
+                return (workspace_root / ".nagato" / "handovers" / "sessions" / session_id / self.file_path).resolve()
+        return (workspace_root / self.file_path).resolve()
 
-    def apply_undo(self, workspace_root: Path, session_id: Optional[str] = None) -> None:
+    def apply_undo(self, workspace_root: Path, session_id: Optional[str] = None, context: Optional[Any] = None) -> None:
         target = self._resolve_target(workspace_root, session_id)
         # Check conflict against after state
         if self.after_exists:
@@ -212,7 +284,9 @@ class FileEffect:
                 with target.open("r", encoding="utf-8", errors="replace", newline="") as file:
                     current_content = file.read()
                 current_hash = _compute_sha256(current_content)
-                if self.after_hash and current_hash != self.after_hash:
+                norm_current_hash = _compute_sha256("\n".join(current_content.splitlines()))
+                norm_after_hash = _compute_sha256("\n".join(self.after_content.splitlines())) if self.after_content else self.after_hash
+                if self.after_hash and current_hash != self.after_hash and norm_current_hash != norm_after_hash:
                     raise UndoConflictError(f"UNDO_CONFLICT: File {self.file_path} content hash mismatch before undo.")
         else:
             if target.exists():
@@ -232,7 +306,7 @@ class FileEffect:
                 else:
                     target.unlink()
 
-    def apply_redo(self, workspace_root: Path, session_id: Optional[str] = None) -> None:
+    def apply_redo(self, workspace_root: Path, session_id: Optional[str] = None, context: Optional[Any] = None) -> None:
         target = self._resolve_target(workspace_root, session_id)
         # Check conflict against before state
         if self.before_exists:
@@ -242,7 +316,9 @@ class FileEffect:
                 with target.open("r", encoding="utf-8", errors="replace", newline="") as file:
                     current_content = file.read()
                 current_hash = _compute_sha256(current_content)
-                if self.before_hash and current_hash != self.before_hash:
+                norm_current_hash = _compute_sha256("\n".join(current_content.splitlines()))
+                norm_before_hash = _compute_sha256("\n".join(self.before_content.splitlines())) if self.before_content else self.before_hash
+                if self.before_hash and current_hash != self.before_hash and norm_current_hash != norm_before_hash:
                     raise UndoConflictError(f"REDO_CONFLICT: File {self.file_path} content hash mismatch before redo.")
         else:
             if target.exists():
@@ -264,7 +340,7 @@ class FileEffect:
 
 
 class FsmStateEffect:
-    """Reversible effect on the FSM state JSON file."""
+    """Reversible effect on the FSM state JSON file and cognitive handoff fields."""
 
     effect_type: str = EffectType.FSM_STATE.value
 
@@ -273,10 +349,26 @@ class FsmStateEffect:
         session_id: str,
         before_state: Optional[str] = None,
         after_state: Optional[str] = None,
+        before_handoff_count: int = 0,
+        after_handoff_count: int = 0,
+        before_handoff_artifact: Optional[str] = None,
+        after_handoff_artifact: Optional[str] = None,
+        before_handoff_boot_block: Optional[str] = None,
+        after_handoff_boot_block: Optional[str] = None,
+        before_hard_handoff_tokens: Optional[int] = None,
+        after_hard_handoff_tokens: Optional[int] = None,
     ):
         self.session_id = session_id
         self.before_state = before_state
         self.after_state = after_state
+        self.before_handoff_count = before_handoff_count
+        self.after_handoff_count = after_handoff_count
+        self.before_handoff_artifact = before_handoff_artifact
+        self.after_handoff_artifact = after_handoff_artifact
+        self.before_handoff_boot_block = before_handoff_boot_block
+        self.after_handoff_boot_block = after_handoff_boot_block
+        self.before_hard_handoff_tokens = before_hard_handoff_tokens
+        self.after_hard_handoff_tokens = after_hard_handoff_tokens
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -284,6 +376,14 @@ class FsmStateEffect:
             "session_id": self.session_id,
             "before_state": self.before_state,
             "after_state": self.after_state,
+            "before_handoff_count": self.before_handoff_count,
+            "after_handoff_count": self.after_handoff_count,
+            "before_handoff_artifact": self.before_handoff_artifact,
+            "after_handoff_artifact": self.after_handoff_artifact,
+            "before_handoff_boot_block": self.before_handoff_boot_block,
+            "after_handoff_boot_block": self.after_handoff_boot_block,
+            "before_hard_handoff_tokens": self.before_hard_handoff_tokens,
+            "after_hard_handoff_tokens": self.after_hard_handoff_tokens,
         }
 
     @classmethod
@@ -292,6 +392,14 @@ class FsmStateEffect:
             session_id=data["session_id"],
             before_state=data.get("before_state"),
             after_state=data.get("after_state"),
+            before_handoff_count=data.get("before_handoff_count", 0),
+            after_handoff_count=data.get("after_handoff_count", 0),
+            before_handoff_artifact=data.get("before_handoff_artifact"),
+            after_handoff_artifact=data.get("after_handoff_artifact"),
+            before_handoff_boot_block=data.get("before_handoff_boot_block"),
+            after_handoff_boot_block=data.get("after_handoff_boot_block"),
+            before_hard_handoff_tokens=data.get("before_hard_handoff_tokens"),
+            after_hard_handoff_tokens=data.get("after_hard_handoff_tokens"),
         )
 
     def _resolve_state_file(self, workspace_root: Path) -> Path:
@@ -301,23 +409,138 @@ class FsmStateEffect:
             get_state_file_path = None  # type: ignore[misc]  # fsm-only; standalone gets None
         return get_state_file_path(self.session_id)
 
-    def apply_undo(self, workspace_root: Path, session_id: Optional[str] = None) -> None:
-        if not self.before_state:
-            return
+    def apply_undo(self, workspace_root: Path, session_id: Optional[str] = None, context: Optional[Any] = None) -> None:
+        if self.before_state:
+            try:
+                state_file = self._resolve_state_file(workspace_root)
+                state_file.parent.mkdir(parents=True, exist_ok=True)
+                state_file.write_text(self.before_state, encoding="utf-8")
+            except Exception:
+                pass
         try:
             state_file = self._resolve_state_file(workspace_root)
-            state_file.parent.mkdir(parents=True, exist_ok=True)
-            state_file.write_text(self.before_state, encoding="utf-8")
+            if state_file.exists():
+                data = json.loads(state_file.read_text(encoding="utf-8"))
+                data["handoff_count"] = self.before_handoff_count
+                state_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        if context is not None:
+            if hasattr(context, "handoff_count"):
+                context.handoff_count = self.before_handoff_count
+            if hasattr(context, "last_handoff_artifact"):
+                context.last_handoff_artifact = self.before_handoff_artifact
+            if hasattr(context, "last_handoff_boot_block"):
+                context.last_handoff_boot_block = self.before_handoff_boot_block
+            if hasattr(context, "last_hard_handoff_tokens"):
+                context.last_hard_handoff_tokens = self.before_hard_handoff_tokens
+
+    def apply_redo(self, workspace_root: Path, session_id: Optional[str] = None, context: Optional[Any] = None) -> None:
+        if self.after_state:
+            try:
+                state_file = self._resolve_state_file(workspace_root)
+                state_file.parent.mkdir(parents=True, exist_ok=True)
+                state_file.write_text(self.after_state, encoding="utf-8")
+            except Exception:
+                pass
+        try:
+            state_file = self._resolve_state_file(workspace_root)
+            if state_file.exists():
+                data = json.loads(state_file.read_text(encoding="utf-8"))
+                data["handoff_count"] = self.after_handoff_count
+                state_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        if context is not None:
+            if hasattr(context, "handoff_count"):
+                context.handoff_count = self.after_handoff_count
+            if hasattr(context, "last_handoff_artifact"):
+                context.last_handoff_artifact = self.after_handoff_artifact
+            if hasattr(context, "last_handoff_boot_block"):
+                context.last_handoff_boot_block = self.after_handoff_boot_block
+            if hasattr(context, "last_hard_handoff_tokens"):
+                context.last_hard_handoff_tokens = self.after_hard_handoff_tokens
+
+
+class SubgoalsEffect:
+    """Reversible effect on subgoals.json for a session."""
+
+    effect_type: str = EffectType.SUBGOALS.value
+
+    def __init__(
+        self,
+        session_id: str,
+        before_content: Optional[str] = None,
+        after_content: Optional[str] = None,
+    ):
+        self.session_id = session_id
+        self.before_content = before_content
+        self.after_content = after_content
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "effect_type": self.effect_type,
+            "session_id": self.session_id,
+            "before_content": self.before_content,
+            "after_content": self.after_content,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> SubgoalsEffect:
+        return cls(
+            session_id=data["session_id"],
+            before_content=data.get("before_content"),
+            after_content=data.get("after_content"),
+        )
+
+    def _resolve_subgoals_file(self, workspace_root: Path) -> Path:
+        try:
+            try:
+                from fsm.config_paths import _get_yaml_value  # host-only
+            except (ImportError, Exception):
+                _get_yaml_value = None  # type: ignore[misc]  # fsm-only; standalone gets None
+            config_dir = _get_yaml_value("fsm.paths.handover_dir", ".nagato/handovers", workspace_root=workspace_root)
+            return (workspace_root / config_dir / "sessions" / self.session_id / "subgoals.json").resolve()
+        except Exception:
+            return (workspace_root / ".nagato" / "handovers" / "sessions" / self.session_id / "subgoals.json").resolve()
+
+    def apply_undo(self, workspace_root: Path, session_id: Optional[str] = None, context: Optional[Any] = None) -> None:
+        target = self._resolve_subgoals_file(workspace_root)
+        if self.before_content is not None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(self.before_content, encoding="utf-8")
+            if context is not None and hasattr(context, "subgoal_stack"):
+                try:
+                    context.subgoal_stack = json.loads(self.before_content).get("stack", [])
+                except Exception:
+                    pass
+        elif target.exists():
+            target.unlink()
+            if context is not None and hasattr(context, "subgoal_stack"):
+                context.subgoal_stack = []
+        try:
+            from nagato_tools import subgoals as subgoals_module
+            subgoals_module._fire_reload_callback()
         except Exception:
             pass
 
-    def apply_redo(self, workspace_root: Path, session_id: Optional[str] = None) -> None:
-        if not self.after_state:
-            return
+    def apply_redo(self, workspace_root: Path, session_id: Optional[str] = None, context: Optional[Any] = None) -> None:
+        target = self._resolve_subgoals_file(workspace_root)
+        if self.after_content is not None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(self.after_content, encoding="utf-8")
+            if context is not None and hasattr(context, "subgoal_stack"):
+                try:
+                    context.subgoal_stack = json.loads(self.after_content).get("stack", [])
+                except Exception:
+                    pass
+        elif target.exists():
+            target.unlink()
+            if context is not None and hasattr(context, "subgoal_stack"):
+                context.subgoal_stack = []
         try:
-            state_file = self._resolve_state_file(workspace_root)
-            state_file.parent.mkdir(parents=True, exist_ok=True)
-            state_file.write_text(self.after_state, encoding="utf-8")
+            from nagato_tools import subgoals as subgoals_module
+            subgoals_module._fire_reload_callback()
         except Exception:
             pass
 
@@ -403,6 +626,9 @@ class SqliteRowEffect:
         norm_live = _normalize_row(live)
         norm_exp = expected  # already normalized
         for k, v in norm_exp.items():
+            if (self.table == "memory_nodes" and k == "last_synced_at"
+                    and norm_live.get("origin") == norm_exp.get("origin") == "ast"):
+                continue
             if k not in norm_live or norm_live[k] != v:
                 return False
         return True
@@ -503,6 +729,10 @@ def deserialize_effect(data: Dict[str, Any]) -> Any:
         return FsmStateEffect.from_dict(data)
     elif etype == EffectType.SQLITE_ROW.value:
         return SqliteRowEffect.from_dict(data)
+    elif etype == EffectType.SUBGOALS.value:
+        return SubgoalsEffect.from_dict(data)
+    elif etype == EffectType.OBSERVATION_PUSH.value:
+        return ObservationPushOp.from_dict(data)
     else:
         raise ValueError(f"Unknown effect type: {etype}")
 
@@ -655,11 +885,39 @@ class ActionContext:
         self,
         before_state: Optional[str] = None,
         after_state: Optional[str] = None,
+        before_handoff_count: int = 0,
+        after_handoff_count: int = 0,
+        before_handoff_artifact: Optional[str] = None,
+        after_handoff_artifact: Optional[str] = None,
+        before_handoff_boot_block: Optional[str] = None,
+        after_handoff_boot_block: Optional[str] = None,
+        before_hard_handoff_tokens: Optional[int] = None,
+        after_hard_handoff_tokens: Optional[int] = None,
     ) -> None:
         effect = FsmStateEffect(
             session_id=self.manifest.session_id,
             before_state=before_state,
             after_state=after_state,
+            before_handoff_count=before_handoff_count,
+            after_handoff_count=after_handoff_count,
+            before_handoff_artifact=before_handoff_artifact,
+            after_handoff_artifact=after_handoff_artifact,
+            before_handoff_boot_block=before_handoff_boot_block,
+            after_handoff_boot_block=after_handoff_boot_block,
+            before_hard_handoff_tokens=before_hard_handoff_tokens,
+            after_hard_handoff_tokens=after_hard_handoff_tokens,
+        )
+        self.add_effect(effect)
+
+    def record_subgoals_change(
+        self,
+        before_content: Optional[str] = None,
+        after_content: Optional[str] = None,
+    ) -> None:
+        effect = SubgoalsEffect(
+            session_id=self.manifest.session_id,
+            before_content=before_content,
+            after_content=after_content,
         )
         self.add_effect(effect)
 
@@ -684,6 +942,22 @@ class ActionContext:
         )
         self.add_effect(effect)
 
+    def record_observation_push(
+        self,
+        buffer_name: str,
+        entry: dict,
+        index: Optional[int] = None,
+        before_entry: Optional[dict] = None,
+    ) -> None:
+        """Record an observation buffer push for undo/redo."""
+        effect = ObservationPushOp(
+            buffer_name=buffer_name,
+            entry=entry,
+            index=index,
+            before_entry=before_entry,
+        )
+        self.add_effect(effect)
+
     def commit(self, state_after: Optional[str] = None, journal_step: Optional[int] = None) -> None:
         if self._is_finished:
             return
@@ -699,18 +973,21 @@ class ActionContext:
         self.journal._commit_action(self.manifest, append_index=journal_step is None)
         if original_step != self.manifest.step_id:
             self.journal._manifest_path(original_step).unlink(missing_ok=True)
-        if self.journal.context is not None:
+        if self.journal.context is not None and hasattr(self.journal.context, "finalize_action_for_undo"):
             self.journal.context.finalize_action_for_undo(self)
         self._is_finished = True
 
-    def abort(self, reason: Optional[str] = None) -> None:
+    def abort(self, reason: Optional[str] = None, preserve_subgoals: bool = False) -> None:
         if self._is_finished:
             return
         # Compensate any recorded effects in reverse order
-        self.journal._compensate_effects(self.manifest.effects)
+        effects = self.manifest.effects
+        if preserve_subgoals:
+            effects = [effect for effect in effects if not isinstance(effect, SubgoalsEffect)]
+        self.journal._compensate_effects(effects)
         self.manifest.state = ActionState.ABORTED.value
         self.journal._write_manifest(self.manifest)
-        if self.journal.context is not None:
+        if self.journal.context is not None and hasattr(self.journal.context, "discard_action_for_undo"):
             self.journal.context.discard_action_for_undo(self)
         _emit_telemetry(
             self.manifest.session_id,
@@ -816,7 +1093,10 @@ class ActionJournal:
         """Apply inverse of effects in reverse order."""
         for effect in reversed(effects):
             if hasattr(effect, "apply_undo"):
-                effect.apply_undo(self.workspace_root, self.session_id)
+                try:
+                    effect.apply_undo(self.workspace_root, self.session_id, context=self.context)
+                except TypeError:
+                    effect.apply_undo(self.workspace_root, self.session_id)
 
     def begin_action(
         self,
@@ -868,12 +1148,20 @@ class ActionJournal:
         try:
             for effect in effects if redo else reversed(effects):
                 if hasattr(effect, direction):
-                    getattr(effect, direction)(self.workspace_root, self.session_id)
+                    method = getattr(effect, direction)
+                    try:
+                        method(self.workspace_root, self.session_id, context=self.context)
+                    except TypeError:
+                        method(self.workspace_root, self.session_id)
                     applied.append(effect)
         except Exception as exc:
             try:
                 for effect in reversed(applied):
-                    getattr(effect, reverse_direction)(self.workspace_root, self.session_id)
+                    method = getattr(effect, reverse_direction)
+                    try:
+                        method(self.workspace_root, self.session_id, context=self.context)
+                    except TypeError:
+                        method(self.workspace_root, self.session_id)
             except Exception as rollback_exc:
                 raise UndoConflictError(f"Action failed: {exc}; rollback also failed: {rollback_exc}") from rollback_exc
             raise
