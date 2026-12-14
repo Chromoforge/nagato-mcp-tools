@@ -9,24 +9,24 @@ from nagato_tools.errors import _nagato_error as nagato_error
 from nagato_tools.lint import nagato_lint, validate_content_syntax
 from nagato_tools.read import _check_irrelevance_guard
 from nagato_tools.semanticindex import SemanticIndexSearch
-from nagato_tools.config import get_semantic_search_config, resolve_allowed_path
+from nagato_tools.config import resolve_allowed_write_path
 from nagato_tools.context_utils import _get_context, _get_workspace_root, set_active_fsm, _get_fsm_instance
 def _get_workspace_root(ctx=None) -> Path:
-    """Get workspace root from context or fall back to cwd."""
+    """Get workspace root from context or fall back to config."""
     if ctx is not None and hasattr(ctx, 'workspace_root'):
         return ctx.workspace_root
-    return Path.cwd()
+    # Fall back to config-based resolution (uses nagato_tools.config.get_workspace_root)
+    try:
+        from nagato_tools.config import get_workspace_root as _config_get_workspace_root
+        return _config_get_workspace_root()
+    except ImportError:
+        return Path.cwd()
 
 
 
-def _get_semantic_indexer() -> SemanticIndexSearch:
+def _get_semantic_indexer(ctx: Optional[Any] = None) -> SemanticIndexSearch:
     """Create a SemanticIndexSearch instance with current config (including docstring_only)."""
-    config = get_semantic_search_config()
-    return SemanticIndexSearch(config={
-        "db_path": config.db_path,
-        "embedding_model": config.embedding_model,
-        "docstring_only": config.docstring_only,
-    })
+    return SemanticIndexSearch(ctx=ctx)
 
 
 def _get_completion_message(ctx: Any) -> str:
@@ -157,11 +157,11 @@ async def nagato_edit(
         _ctx: Optional session context (injected by facade). If not provided, uses the global session.
     """
     workspace_root = _get_workspace_root(_ctx)
-    target_file, is_allowed = resolve_allowed_path(file, ctx=_ctx, workspace_root=workspace_root)
+    target_file, is_allowed = resolve_allowed_write_path(file, ctx=_ctx, workspace_root=workspace_root)
 
     # Guard: prevent path traversal outside workspace
     if not is_allowed:
-        return nagato_error(f"Path {file} resolves outside workspace root.", tool="nagato_edit")
+        return nagato_error(f"Path {file} is protected or resolves outside workspace root.", tool="nagato_edit")
 
     file_exists = target_file.exists()
 
@@ -191,7 +191,7 @@ async def nagato_edit(
         # Write replacement as full file content
         target_file.write_text(replacement, encoding="utf-8", newline="")
         ctx.mark_file_modified(file)
-        sync_queued = (_get_semantic_indexer().update_symbol_tables_only(file) and False)
+        sync_queued = (_get_semantic_indexer(_ctx).update_symbol_tables_only(file, ctx=_ctx) and False)
         if _ctx is not None:
             setattr(_ctx, "_last_insight_sync_queued", sync_queued)
             rolled = _check_post_edit(file, _ctx, "nagato_edit")
@@ -287,7 +287,7 @@ async def nagato_edit(
         # newline="" disables Windows os.linesep translation; content already
         # carries its original \n/\r\n bytes verbatim from the manual decode above.
         target_file.write_text(new_content, encoding="utf-8", newline="")
-        sync_queued = (_get_semantic_indexer().update_symbol_tables_only(file) and False)
+        sync_queued = (_get_semantic_indexer(_ctx).update_symbol_tables_only(file, ctx=_ctx) and False)
         if _ctx is not None:
             setattr(_ctx, "_last_insight_sync_queued", sync_queued)
             rolled = _check_post_edit(file, _ctx, "nagato_edit")
@@ -329,11 +329,11 @@ async def nagato_edit_lines(
         The new_code becomes the complete file content.
     """
     workspace_root = _get_workspace_root(_ctx)
-    target_file, is_allowed = resolve_allowed_path(file, ctx=_ctx, workspace_root=workspace_root)
+    target_file, is_allowed = resolve_allowed_write_path(file, ctx=_ctx, workspace_root=workspace_root)
 
     # Guard: prevent path traversal outside workspace
     if not is_allowed:
-        return nagato_error(f"Path {file} resolves outside workspace root.", tool="nagato_edit_lines")
+        return nagato_error(f"Path {file} is protected or resolves outside workspace root.", tool="nagato_edit_lines")
 
     file_exists = target_file.exists()
 
@@ -361,7 +361,7 @@ async def nagato_edit_lines(
         if action_context is not None and hasattr(action_context, "record_file_change"):
             action_context.record_file_change(file, before_content=None, after_content=new_code, is_new=True)
 
-        sync_queued = (_get_semantic_indexer().update_symbol_tables_only(file) and False)
+        sync_queued = (_get_semantic_indexer(_ctx).update_symbol_tables_only(file, ctx=_ctx) and False)
         if _ctx is not None:
             setattr(_ctx, "_last_insight_sync_queued", sync_queued)
             rolled = _check_post_edit(file, _ctx, "nagato_edit_lines")
@@ -522,7 +522,7 @@ async def nagato_edit_lines(
         target_file.write_text(new_content_for_undo, encoding="utf-8", newline="")
         ctx.mark_file_modified(file)
 
-        sync_queued = (_get_semantic_indexer().update_symbol_tables_only(file) and False)
+        sync_queued = (_get_semantic_indexer(_ctx).update_symbol_tables_only(file, ctx=_ctx) and False)
         if _ctx is not None:
             setattr(_ctx, "_last_insight_sync_queued", sync_queued)
             rolled = _check_post_edit(file, _ctx, "nagato_edit_lines")
@@ -553,11 +553,11 @@ async def nagato_delete(
         _ctx: Optional session context (injected by facade). If not provided, uses the global session.
     """
     workspace_root = _get_workspace_root(_ctx)
-    target_file, is_allowed = resolve_allowed_path(file, ctx=_ctx, workspace_root=workspace_root)
+    target_file, is_allowed = resolve_allowed_write_path(file, ctx=_ctx, workspace_root=workspace_root)
 
     # Guard: prevent path traversal outside workspace
     if not is_allowed:
-        return nagato_error(f"Path {file} resolves outside workspace root.", tool="nagato_delete")
+        return nagato_error(f"Path {file} is protected or resolves outside workspace root.", tool="nagato_delete")
 
     if not target_file.exists():
         return nagato_error(f"File {file} not found.", tool="nagato_delete")
@@ -593,7 +593,7 @@ async def nagato_delete(
         target_file.unlink()
 
         # Update symbol index and Insight graph
-        sync_queued = (_get_semantic_indexer().update_symbol_tables_only(file) and False)
+        sync_queued = (_get_semantic_indexer(_ctx).update_symbol_tables_only(file, ctx=_ctx) and False)
         if _ctx is not None:
             setattr(_ctx, "_last_insight_sync_queued", sync_queued)
             rolled = _check_post_edit(file, _ctx, "nagato_delete")
@@ -622,16 +622,16 @@ async def nagato_rename(
         _ctx: Optional session context (injected by facade). If not provided, uses the global session.
     """
     workspace_root = _get_workspace_root(_ctx)
-    source_file, source_allowed = resolve_allowed_path(source, ctx=_ctx, workspace_root=workspace_root)
-    dest_file, dest_allowed = resolve_allowed_path(destination, ctx=_ctx, workspace_root=workspace_root)
+    source_file, source_allowed = resolve_allowed_write_path(source, ctx=_ctx, workspace_root=workspace_root, protect_ancestors=True)
+    dest_file, dest_allowed = resolve_allowed_write_path(destination, ctx=_ctx, workspace_root=workspace_root)
 
     # Guard: prevent path traversal outside workspace for source
     if not source_allowed:
-        return nagato_error(f"Source path {source} resolves outside workspace root.", tool="nagato_rename")
+        return nagato_error(f"Source path {source} is protected or resolves outside workspace root.", tool="nagato_rename")
 
     # Guard: prevent path traversal outside workspace for destination
     if not dest_allowed:
-        return nagato_error(f"Destination path {destination} resolves outside workspace root.", tool="nagato_rename")
+        return nagato_error(f"Destination path {destination} is protected or resolves outside workspace root.", tool="nagato_rename")
 
     if not source_file.exists():
         return nagato_error(f"Source file {source} not found.", tool="nagato_rename")
@@ -699,10 +699,10 @@ async def nagato_rename(
                 store.close()
         
         # Update symbol index for both files
-        sync_queued_source = (_get_semantic_indexer().update_symbol_tables_only(source) and False)
+        sync_queued_source = (_get_semantic_indexer(_ctx).update_symbol_tables_only(source, ctx=_ctx) and False)
         if _ctx is not None:
             setattr(_ctx, "_last_insight_sync_queued", sync_queued_source)
-        sync_queued_dest = (_get_semantic_indexer().update_symbol_tables_only(destination) and False)
+        sync_queued_dest = (_get_semantic_indexer(_ctx).update_symbol_tables_only(destination, ctx=_ctx) and False)
         if _ctx is not None:
             setattr(_ctx, "_last_insight_sync_queued", sync_queued_dest)
             rolled = _check_post_edit(destination, _ctx, "nagato_rename")
@@ -731,11 +731,11 @@ async def nagato_create_dir(
         _ctx: Optional session context (injected by facade). If not provided, uses the global session.
     """
     workspace_root = _get_workspace_root(_ctx)
-    target_dir, is_allowed = resolve_allowed_path(dir, ctx=_ctx, workspace_root=workspace_root)
+    target_dir, is_allowed = resolve_allowed_write_path(dir, ctx=_ctx, workspace_root=workspace_root)
 
     # Guard: prevent path traversal outside workspace
     if not is_allowed:
-        return nagato_error(f"Path {dir} resolves outside workspace root.", tool="nagato_create_dir")
+        return nagato_error(f"Path {dir} is protected or resolves outside workspace root.", tool="nagato_create_dir")
 
     if target_dir.exists():
         if target_dir.is_file():

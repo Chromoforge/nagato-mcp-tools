@@ -12,7 +12,19 @@ from dataclasses import dataclass, field
 
 DEFAULT_IGNORED_DIRS = (
     ".venv", "venv", "env", ".git", "__pycache__", ".pytest_cache",
-    ".egg-info", "rpgproxy.egg-info", "dist", "build",
+    ".egg-info", "rpgproxy.egg-info", "dist", "build", "node_modules",
+    "webui_dist",
+)
+
+DEFAULT_IGNORED_EXTENSIONS = (
+    ".log", ".tmp", ".temp", ".bak", ".swp", ".swo", ".cache",
+    ".pid", ".lock", ".DS_Store", ".class", ".pyc", ".pyo",
+)
+
+DEFAULT_IGNORED_FILES = (
+    "*.log", "*.tmp", "*.temp", "*.bak", "*.swp", "*.swo",
+    "*.pid", "*.lock", "*.class", "*.pyc", "*.pyo", "*.json",
+    "Thumbs.db", "desktop.ini", "ehthumbs.db",
 )
 
 
@@ -35,6 +47,9 @@ class SemanticSearchConfig:
     search_root: str = ""  # Optional override for semantic search base directory
     search_dirs: list[str] = field(default_factory=list)  # Optional whitelist of subdirs to index (relative to search_root)
     docstring_only: bool = True  # If True, only embed docstrings instead of full function/class bodies
+    max_file_bytes: int = 2 * 1024 * 1024  # 2MB default max file size to process
+    batch_size: int = 50  # Number of files to process per batch (limits memory)
+    max_memory_mb: int = 512  # Soft memory limit per batch in MB
 
     def __post_init__(self):
         # Set dimension based on model if not explicitly set
@@ -147,7 +162,16 @@ class FunctionsConfig:
     law: LawConfig = field(default_factory=LawConfig)
     anime: AnimeConfig = field(default_factory=AnimeConfig)
     ignored_dirs: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORED_DIRS))
-    insight: dict = field(default_factory=dict)
+    ignored_extensions: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORED_EXTENSIONS))
+    ignored_files: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORED_FILES))
+    insight: dict = field(default_factory=lambda: {
+        "enabled": False,
+        "embedding_provider": "fastembed",
+        "embedding_model": "jinaai/jina-embeddings-v2-base-code",
+        "embedding_base_url": "http://localhost:11434",
+        "embedding_dimension": 768,
+        "max_file_bytes": 2 * 1024 * 1024,  # 2MB default
+    })
     tool_token_limits: dict[str, Any] = field(default_factory=lambda: {
         "read": 6000,
         "search": 2000,
@@ -177,6 +201,10 @@ class FunctionsConfig:
             idx_data = data["indexing"]
             if "ignored_dirs" in idx_data and isinstance(idx_data["ignored_dirs"], list):
                 config.ignored_dirs = idx_data["ignored_dirs"]
+        if "ignored_extensions" in data and isinstance(data["ignored_extensions"], list):
+            config.ignored_extensions = data["ignored_extensions"]
+        if "ignored_files" in data and isinstance(data["ignored_files"], list):
+            config.ignored_files = data["ignored_files"]
         if "insight" in data and isinstance(data["insight"], dict):
             config.insight = data["insight"]
         if "tool_token_limits" in data and isinstance(data["tool_token_limits"], dict):
@@ -331,6 +359,8 @@ def _write_functions_config(config: FunctionsConfig, config_path: Path) -> None:
         "allowed_roots": config.allowed_roots,
         "denied_paths": config.denied_paths,
         "ignored_dirs": config.ignored_dirs,
+        "ignored_extensions": config.ignored_extensions,
+        "ignored_files": config.ignored_files,
         "insight": config.insight,
         "tool_token_limits": config.tool_token_limits,
         "tool_filtering": config.tool_filtering,
@@ -350,6 +380,9 @@ def _write_functions_config(config: FunctionsConfig, config_path: Path) -> None:
             "search_root": config.semantic_search.search_root,
             "search_dirs": config.semantic_search.search_dirs,
             "docstring_only": config.semantic_search.docstring_only,
+            "max_file_bytes": config.semantic_search.max_file_bytes,
+            "batch_size": config.semantic_search.batch_size,
+            "max_memory_mb": config.semantic_search.max_memory_mb,
         },
         "lint": {
             "enabled": config.lint.enabled,
@@ -411,6 +444,16 @@ def get_lint_config(config_path: Optional[Path] = None, ctx: Optional[Any] = Non
 def get_ignored_dirs(config_path: Optional[Path] = None, ctx: Optional[Any] = None) -> frozenset[str]:
     """Get ignored directories set as a frozenset."""
     return frozenset(load_functions_config(config_path, ctx).ignored_dirs)
+
+
+def get_ignored_extensions(config_path: Optional[Path] = None, ctx: Optional[Any] = None) -> frozenset[str]:
+    """Get ignored file extensions set as a frozenset."""
+    return frozenset(load_functions_config(config_path, ctx).ignored_extensions)
+
+
+def get_ignored_files(config_path: Optional[Path] = None, ctx: Optional[Any] = None) -> frozenset[str]:
+    """Get ignored file patterns set as a frozenset."""
+    return frozenset(load_functions_config(config_path, ctx).ignored_files)
 
 
 def get_allowed_roots(config_path: Optional[Path] = None, ctx: Optional[Any] = None, workspace_root: Optional[Path] = None) -> list[Path]:
@@ -491,10 +534,28 @@ def resolve_allowed_path(path_str: str | Path, ctx: Optional[Any] = None, worksp
     return resolved, True
 
 
+def resolve_allowed_write_path(path_str: str | Path, ctx: Optional[Any] = None, workspace_root: Optional[Path] = None, protect_ancestors: bool = False) -> tuple[Optional[Path], bool]:
+    if workspace_root is None:
+        workspace_root = _get_workspace_root(ctx)
+    resolved, allowed = resolve_allowed_path(path_str, ctx=ctx, workspace_root=workspace_root)
+    if not allowed or resolved is None:
+        return resolved, False
+    requested = Path(path_str)
+    if not requested.is_absolute():
+        requested = workspace_root / requested
+    if any(part.casefold() == ".nagato" for part in requested.parts + resolved.parts):
+        return resolved, False
+    for root in get_allowed_roots(ctx=ctx, workspace_root=workspace_root):
+        protected_root = (root / ".nagato").resolve()
+        if resolved.is_relative_to(protected_root) or (protect_ancestors and protected_root.is_relative_to(resolved)):
+            return resolved, False
+    return resolved, True
+
+
 def get_insight_config(config_path: Optional[Path] = None) -> dict:
     """Get the insight configuration with sensible defaults.
     
-    Returns dict with keys: enabled, embedding_provider, embedding_model, embedding_base_url, embedding_dimension.
+    Returns dict with keys: enabled, embedding_provider, embedding_model, embedding_base_url, embedding_dimension, max_file_bytes.
     Checks .nagato/functions_config.json first (standalone / project override), then falls back to fsm.config.
     """
     cfg = load_functions_config(config_path)
@@ -505,6 +566,7 @@ def get_insight_config(config_path: Optional[Path] = None) -> dict:
             "embedding_model": "jinaai/jina-embeddings-v2-base-code",
             "embedding_base_url": "http://localhost:11434",
             "embedding_dimension": 768,
+            "max_file_bytes": 2 * 1024 * 1024,  # 2MB default
         }
         res = dict(defaults)
         res.update(cfg.insight)
@@ -523,6 +585,7 @@ def get_insight_config(config_path: Optional[Path] = None) -> dict:
         "embedding_model": "jinaai/jina-embeddings-v2-base-code",
         "embedding_base_url": "http://localhost:11434",
         "embedding_dimension": 768,
+        "max_file_bytes": 2 * 1024 * 1024,  # 2MB default
     }
 
 

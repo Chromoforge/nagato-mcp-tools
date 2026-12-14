@@ -2,7 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 
-from nagato_tools.config import get_lint_config, get_workspace_root, resolve_allowed_path
+from nagato_tools.config import get_lint_config, resolve_allowed_path
 from nagato_tools.errors import _nagato_error as nagato_error
 
 
@@ -53,15 +53,14 @@ async def nagato_lint(file: str, _ctx=None) -> str:
         file: Relative path to the file from the workspace root.
         _ctx: Optional session context (injected by facade).
     """
-    workspace_root = get_workspace_root()
-    target_file, is_allowed = resolve_allowed_path(file, ctx=_ctx, workspace_root=workspace_root)
+    target_file, is_allowed = resolve_allowed_path(file, ctx=_ctx)
 
     # Guard: prevent path traversal outside workspace
     if not is_allowed:
         return nagato_error(f"Path {file} resolves outside workspace root.", tool="nagato_lint")
 
     # Load lint configuration
-    lint_config = get_lint_config()
+    lint_config = get_lint_config(ctx=_ctx)
 
     # Check if linting is enabled
     if not lint_config.enabled:

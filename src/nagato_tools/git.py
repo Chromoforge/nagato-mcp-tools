@@ -5,7 +5,7 @@ from typing import Any, Optional
 
 from nagato_tools.config import get_workspace_root
 from nagato_tools.errors import _nagato_error as nagato_error
-from nagato_tools.config import resolve_allowed_path
+from nagato_tools.config import resolve_allowed_write_path
 
 
 def _get_workspace_root(ctx: Optional[Any] = None) -> Path:
@@ -78,8 +78,36 @@ async def nagato_git(command: str, args: str = "", _ctx: Optional[Any] = None) -
                     "Expected a hash (e.g. 'a1b2c3d'), HEAD, HEAD~N, or <ref>~N.",
                     tool="nagato_git",
                 )
+            workspace_root = _get_workspace_root(_ctx)
+            commit_result = subprocess.run(
+                ["git", "rev-parse", "--verify", f"{commit}^{{commit}}"],
+                cwd=str(workspace_root), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+            )
+            if commit_result.returncode != 0:
+                return nagato_error(f"Cannot inspect commit {commit}: {commit_result.stdout.strip()}", tool="nagato_git")
+            commit_hash = commit_result.stdout.strip()
+            root_result = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"], cwd=str(workspace_root),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+            )
+            if root_result.returncode != 0:
+                return nagato_error(f"Cannot inspect repository: {root_result.stdout.strip()}", tool="nagato_git")
+            repo_root = Path(root_result.stdout.strip())
+            paths_result = subprocess.run(
+                ["git", "diff-tree", "--root", "-m", "--no-commit-id", "--no-renames", "--name-only", "-r", "-z", commit_hash, "--"],
+                cwd=str(workspace_root), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+            )
+            if paths_result.returncode != 0:
+                return nagato_error(f"Cannot inspect commit {commit}: {paths_result.stderr.strip()}", tool="nagato_git")
+            for path in filter(None, paths_result.stdout.split("\0")):
+                _, allowed = resolve_allowed_write_path(repo_root / path, ctx=_ctx, workspace_root=workspace_root)
+                if not allowed:
+                    return nagato_error(f"Commit touches protected or inaccessible path: {path}", tool="nagato_git")
             # --no-commit, no auto-commit: agent sees the result and commits itself via nagato_upload
-            return _run(["revert", "--no-commit", commit])
+            return _run(["revert", "--no-commit", commit_hash])
 
         if command == "checkout_file":
             # Format: "<commit> -- <path>"
@@ -91,9 +119,9 @@ async def nagato_git(command: str, args: str = "", _ctx: Optional[Any] = None) -
                 )
             ref, path = parts[0].strip(), parts[1].strip()
             workspace_root = _get_workspace_root(_ctx)
-            target_path, is_allowed = resolve_allowed_path(path, ctx=_ctx, workspace_root=workspace_root)
+            target_path, is_allowed = resolve_allowed_write_path(path, ctx=_ctx, workspace_root=workspace_root, protect_ancestors=True)
             if not is_allowed:
-                return nagato_error(f"Path {path} resolves outside workspace root.", tool="nagato_git")
+                return nagato_error(f"Path {path} is protected or resolves outside workspace root.", tool="nagato_git")
             return _run(["checkout", ref, "--", str(target_path)])
 
         if command == "reset_file":
@@ -101,9 +129,9 @@ async def nagato_git(command: str, args: str = "", _ctx: Optional[Any] = None) -
             if not path:
                 return nagato_error("args must contain the file path.", tool="nagato_git")
             workspace_root = _get_workspace_root(_ctx)
-            target_path, is_allowed = resolve_allowed_path(path, ctx=_ctx, workspace_root=workspace_root)
+            target_path, is_allowed = resolve_allowed_write_path(path, ctx=_ctx, workspace_root=workspace_root, protect_ancestors=True)
             if not is_allowed:
-                return nagato_error(f"Path {path} resolves outside workspace root.", tool="nagato_git")
+                return nagato_error(f"Path {path} is protected or resolves outside workspace root.", tool="nagato_git")
             return _run(["checkout", "HEAD", "--", str(target_path)])
 
         return nagato_error(
