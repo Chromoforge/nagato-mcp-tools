@@ -20,7 +20,7 @@
 - 📚 **Wikipedia Hybrid Search:** SOTA BM25 (FTS5) + Dense Vector (USearch HNSW) with Reciprocal Rank Fusion (RRF). Structural sections via `mwparserfromhell` (no naive chunking). FTS5 always available (zero embeddings). USearch built via CLI after ingestion. Embeddings: FastEmbed `all-MiniLM-L6-v2` (384-dim). Ingestion: `tools/import_wikipedia_dump.py` (streaming, checkpoint/resume). Live API fallback via `nagato_wikipedia_api_search`.
 - ⚖️ **German Law & Decisions Hybrid Search:** SOTA BM25 (FTS5) + Dense Vector (USearch HNSW) with RRF over German federal laws and court decisions. Modular domain packs (`core`, `social`, `labor`, `admin`, `cases_bgh`, etc.), multi-model FastEmbed embeddings (`multilingual-e5-small`, `bge-m3`), and A/B model comparison (`nagato_law_compare_models`). Ingestion via OLDP REST API, Gesetze im Internet XML (GII), or Hugging Face. Two-Stage Search → Fetch.
 - 🎌 **Anime Hybrid Search:** SOTA BM25 (FTS5) + Dense Vector (USearch HNSW) with RRF over anime metadata from anime-offline-database (41k+ entries). Cross-references to MAL, AniList, Kitsu, AniDB, Anime-Planet, AnimeNewsNetwork, LiveChart, Simkl, AnimeCountdown, AniSearch. Modular packs (TV, movies, genres, decades), multi-model embeddings, live AniList/Kitsu API fallback. Two-Stage Search → Fetch.
-- 🧪 **Testing & Quality:** Targeted pytest execution (`nagato_run_test`), configured test suites, and integrated Ruff linting/syntax checks.
+- 🧪 **Testing & Quality:** Targeted pytest execution (`nagato_run_test`), configured test suites, test node discovery (`nagato_discover_tests`), and integrated Ruff linting/syntax checks.
 - 🧰 **Git & Shell:** Git log/diff/status/revert, shell execution, DuckDuckGo web search, and interactive prompts.
 - 🧠 **Smart Pre-Parsing:** Automatic input validation and auto-correction before tool execution — catches malformed arguments early.
 
@@ -125,6 +125,36 @@ On startup with the toggle on, the standalone router logs a line like:
 [nagato] standalone router ready: session_id='proj_my-app' (raw='proj:my-app') workspace=/path/to/project
 [nagato] session-id sanitized: 'proj:my-app' -> 'proj_my-app'
 ```
+
+---
+
+## 🗂️ Unified Workspace Setup
+
+**All Nagato components (MCP tools, API server, VS Code extension, CLI) now use a single unified workspace resolution:**
+
+| Method | Priority | Description |
+|--------|----------|-------------|
+| **Explicit parameter** | 1 (highest) | `--workspace` CLI flag, `workspace_root` API parameter, `projectRoot` VS Code setting |
+| **VS Code workspace folders** | 2 | First folder in `vscode.workspace.workspaceFolders` (extension only) |
+| **Config file** | 3 | `fsm.workspace_root` in `.nagato/config.yaml` (relative to project root) |
+| **Current directory** | 4 (lowest) | `Path.cwd()` fallback |
+
+**Security (HTTP/WebSocket transports only):**
+- Workspaces must be in `~/.nagato/allowed_workspaces.yaml` (auto-populated from registry on first run)
+- MCP stdio transport: **no allowlist needed** (process isolation)
+- Auto-registration: stdio transport auto-registers workspaces in `~/.nagato/workspaces.json`
+
+**Quick setup for a new project:**
+```bash
+cd /path/to/your/project
+nagato-fsm init          # Creates .nagato/config.yaml with workspace_root: "."
+# Or for MCP tools:
+nagato-mcp-tools --workspace /path/to/your/project
+```
+
+**VS Code extension:** Prompts for workspace folder on first session creation, then saves selection.
+
+**Multi-project:** Use `--session-id proj:my-app` (MCP) or separate VS Code windows per project.
 
 ---
 
@@ -256,7 +286,7 @@ The instructions guide the LLM to:
 | **Undo/Redo** | `nagato_undo_standalone` | Granular undo/redo with multi-mode support (steps, time, command, step-target). **Session-scoped**: Each `(workspace, session_id)` pair maintains isolated undo/redo caches under `.nagato/sessions/<session_id>/undo_cache` and `.nagato/sessions/<session_id>/redo_cache`. Default `standalone` session uses `.nagato/undo_cache` and `.nagato/redo_cache`. |
 | **Execution** | `nagato_execute_snippet` | Execute Python snippets with subprocess isolation and timeout limits. |
 | **Lint & Quality** | `nagato_lint` | Syntax checking and automated Ruff linting. |
-| **Testing** | `nagato_run_test`<br>`nagato_run_gold_full`<br>`nagato_run_configured_suite` | Run single pytest test nodes or configured test suites. |
+| **Testing** | `nagato_run_test`<br>`nagato_run_gold_full`<br>`nagato_run_configured_suite`<br>`nagato_discover_tests` | Run single pytest test nodes, configured test suites, or discover test nodes without running them. |
 | **Git** | `nagato_git`<br>`nagato_upload` | Git operations (diff, log, status, revert, checkout) and guarded uploads. |
 | **Wikipedia** | `nagato_wikipedia_search`<br>`nagato_wikipedia_fetch`<br>`nagato_wikipedia_api_search`<br>`nagato_wikipedia_init`<br>`nagato_wikipedia_status`<br>`nagato_build_usearch_index` | SOTA Hybrid Search (BM25 + Dense Vector) with Reciprocal Rank Fusion (RRF). **Structural sections** (no naive chunking) via `mwparserfromhell`. **FTS5 BM25** always available (zero embeddings). **USearch HNSW** for dense ANN (Cosine, 384-dim). RRF: `1/(60+rank_bm25) + 1/(60+rank_dense)`. Graceful fallback to pure BM25 if USearch missing. Embeddings: FastEmbed `all-MiniLM-L6-v2` (384-dim). Ingestion: `tools/import_wikipedia_dump.py` (streaming, checkpoint/resume). |
 | **German Law & Decisions** | `nagato_law_search`<br>`nagato_law_fetch`<br>`nagato_law_init`<br>`nagato_law_status`<br>`nagato_law_build_index`<br>`nagato_law_ingest`<br>`nagato_law_compare_models`<br>`nagato_law_list_packs` | SOTA Hybrid Search (BM25 + Dense Vector) with Reciprocal Rank Fusion (RRF) over German federal laws and court decisions. Modular domain packs (`core`, `social`, `labor`, `admin`, `cases_*`). Per-model and per-pack USearch HNSW vector indexes. Multi-model FastEmbed embeddings (`intfloat/multilingual-e5-small`, `BAAI/bge-m3`). Ingestion via OLDP API, GII XML bulk, or HF Datasets. |
@@ -310,7 +340,7 @@ nagato-ui --workspace /path/to/target-project --port 8080 --open-browser
 - 🪙 **Token Usage Tracking**: Aggregated prompt/completion tokens and interaction breakdown.
 - 🔍 **Overview & Health**: Consolidated workspace telemetry metrics and health checks.
 - 🔌 **Standalone REST API**: HTTP endpoints (`/api/v1/standalone/*`) for external scripts or custom frontends.
-- 🧱 **Hierarchical Compound Nodes**: Insight Graph renders AST containment hierarchies as collapsible containers (Domains → Concepts → Components → Files). Double-click to expand/collapse; clickable breadcrumb trail for instant navigation.
+
 
 ### Building the WebUI from Source
 ```bash
