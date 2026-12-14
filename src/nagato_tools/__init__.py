@@ -28,7 +28,6 @@ from .wikipedia import *
 from .law import *
 from ._post_edit_safety import *
 from .input_repair import *
-from .plan import *
 from .context_utils import *
 from .token_calculator import *
 from .tool_categories import *
@@ -71,6 +70,7 @@ __all__ = [
     "nagato_run_test",
     "nagato_run_gold_full",
     "nagato_run_configured_suite",
+    "nagato_discover_tests",
     "nagato_undo_standalone",
     "nagato_shell",
     "nagato_shell_str",
@@ -89,7 +89,6 @@ __all__ = [
     "nagato_law_search",
     "nagato_law_fetch",
     "nagato_law_compare_models",
-    "nagato_write_plan",
     "ToolFacade",
     "get_tool_facade",
 ]

@@ -232,6 +232,9 @@ class ToolFacade:
     
     def _should_register_tool(self, func_name: str, module_name: str) -> bool:
         """Check if a tool should be registered based on filters."""
+        if self._fsm is None and func_name in {"nagato_write_plan", "nagato_write_plan_node"}:
+            return False
+
         # Denylist takes absolute precedence
         if func_name in self._filter_denied_tools:
             return False
@@ -256,7 +259,7 @@ class ToolFacade:
         import nagato_tools
         
         # List of modules to scan
-        modules_to_scan = ['edit', 'execute', 'search', 'read', 'lint', 'git', 'web', 'test', 'subgoals', 'create', 'debugger', 'extractsignature', 'extractcallgraph', 'semanticindex', 'errors', 'system', 'shell', 'monitor', 'undo', 'wikipedia', 'law', 'token_calculator', 'action_journal', 'plan', 'plan_parser', 'provider_loader', 'suite_dispatcher', 'suite_contract', 'workspace_registry', 'input_repair', '_post_edit_safety', 'config', 'insight_io']
+        modules_to_scan = ['edit', 'execute', 'search', 'read', 'lint', 'git', 'web', 'test', 'subgoals', 'create', 'debugger', 'extractsignature', 'extractcallgraph', 'semanticindex', 'errors', 'system', 'shell', 'monitor', 'undo', 'wikipedia', 'law', 'token_calculator', 'action_journal', 'plan_parser', 'provider_loader', 'suite_dispatcher', 'suite_contract', 'workspace_registry', 'input_repair', '_post_edit_safety', 'config', 'insight_io']
         
         for module_name in modules_to_scan:
             try:
